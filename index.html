@@ -115,7 +115,7 @@ footer{margin-top:-120px}
 <option value="Wishing you a restful holiday and a wonderful new year ahead.">For a colleague</option></select></label>
 <label>Message<textarea id="msg" rows="4" maxlength="160">May your home be warm and your heart be full. Merry Christmas!</textarea></label>
 <p id="count" style="text-align:right;font-size:15px;opacity:.75;margin:-8px 0 8px"></p>
-<label>Your photos from this phone (up to 6 — saved right inside the link)<input id="files" type="file" accept="image/*" multiple></label>
+<label>Your photos from this phone (up to 6)<input id="files" type="file" accept="image/*" multiple></label>
 <button type="button" id="clearPics" class="alt" hidden style="font-size:15px;padding:6px 12px;margin:0 0 10px">Remove uploaded photos</button>
 <label>Photo links, one per line (optional, https:// links)<textarea id="photo" rows="3" maxlength="3000" placeholder="https://..."></textarea></label>
 <label>Ink colour<input id="ink" type="color"></label>
@@ -203,12 +203,15 @@ const isSafeDataImg=u=>typeof u==='string'&&/^data:image\/(jpeg|jpg|png|webp);ba
 const links=v=>String(v||'').split(/\s+/).filter(u=>/^https:\/\//i.test(u)).slice(0,MAX_PICS);
 const allSources=s=>{
  const uploaded=Array.isArray(s.pics)?s.pics.filter(isSafeDataImg):[];
+ const saved=Array.isArray(s.photoUrls)?s.photoUrls.filter(u=>typeof u==='string'&&/^https:\/\//i.test(u)):[];
  const ext=links(s.photo);
- return [...uploaded,...ext].slice(0,MAX_PICS);
+ return [...uploaded,...saved,...ext].slice(0,MAX_PICS);
 };
-let d={c:0,to:'',from:'',msg:$('msg').value,photo:'',pics:[],ink:INK[0],snow:'140',music:true,deco:'auto',tune:'jingle',pos:[]};
+let d={c:0,to:'',from:'',msg:$('msg').value,photo:'',photoUrls:[],pics:[],ink:INK[0],snow:'140',music:true,deco:'auto',tune:'jingle',pos:[]};
 let pics=[];
 let rawFiles=[];
+let savedUrl='',savedKey='';
+const invalidateShare=()=>{savedUrl='';savedKey=''};
 const load1=(src,cors=false)=>new Promise(r=>{
  const im=new Image();
  if(/^https:\/\//i.test(src)){
@@ -258,7 +261,10 @@ async function compressFile(file,maxSide,quality){
   dr.close();
  }
 }
-async function encodeUploads(files){
+async function encodeUploads(files,forServer=true){
+ if(forServer){
+  return (await Promise.all(files.map(f=>compressFile(f,1080,0.8)))).filter(Boolean);
+ }
  const n=files.length;
  const presets=[
   n<=1?[360,0.62]:n===2?[300,0.58]:n<=4?[240,0.54]:[200,0.5],
@@ -340,7 +346,7 @@ function keep(){
   try{localStorage.setItem('xmas',JSON.stringify({...d,pics:[]}))}catch{}
  }
 }
-$('form').oninput=e=>{if(e.target.id==='ready'&&e.target.value)$('msg').value=e.target.value;update();keep()};
+$('form').oninput=e=>{if(e.target.id==='ready'&&e.target.value)$('msg').value=e.target.value;invalidateShare();update();keep()};
 /* Chunked base64url encoder/decoder — safe for large payloads with embedded photos */
 const encode=o=>{
  const bytes=new TextEncoder().encode(JSON.stringify(o));
@@ -355,33 +361,62 @@ const decode=s=>{
  for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
  return JSON.parse(new TextDecoder().decode(bytes));
 };
-const link=()=>location.href.split('#')[0]+'#w='+encode(d);
-function ready(){
+const baseUrl=()=>location.origin+location.pathname;
+const fallbackLink=async()=>{
+ const smallPics=rawFiles.length?await encodeUploads(rawFiles,false):d.pics;
+ return baseUrl()+'#w='+encode({...d,pics:smallPics,photoUrls:[]});
+};
+const cardFingerprint=()=>JSON.stringify({c:d.c,to:d.to,from:d.from,msg:d.msg,photo:d.photo,ink:d.ink,snow:d.snow,music:d.music,deco:d.deco,tune:d.tune,pos:d.pos,pics:d.pics});
+async function getShareUrl(){
+ update();
  if(!location.protocol.startsWith('http')){
   $('note').textContent='Put this page online first, then the link will work for others.';
-  return false;
+  return null;
  }
- const url=link();
- if(url.length>MAX_LINK_BYTES){
-  $('note').textContent='Heads up: this link is very long ('+Math.round(url.length/1024)+' KB). Some chat apps may trim it. Try fewer photos or use https:// links.';
+ const key=cardFingerprint();
+ if(savedUrl&&savedKey===key)return savedUrl;
+ $('note').textContent='Creating your short link...';
+ try{
+  const cardPayload={c:d.c,to:d.to,from:d.from,msg:d.msg,photo:d.photo,ink:d.ink,snow:d.snow,music:d.music,deco:d.deco,tune:d.tune,pos:d.pos};
+  const r=await fetch('/api/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({card:cardPayload,pics:d.pics})});
+  if(r.ok){
+   const data=await r.json();
+   if(data&&data.path){
+    savedUrl=new URL(data.path,baseUrl()).href;
+    savedKey=key;
+    $('note').textContent='Short link ready!';
+    return savedUrl;
+   }
+  }
+  const fb=await fallbackLink();
+  if(r.status===503){
+   $('note').textContent='Using long link for now (connect Vercel Blob storage to enable short links).';
+  }else{
+   $('note').textContent='Could not shorten link right now, using fallback link.';
+  }
+  return fb;
+ }catch{
+  const fb=await fallbackLink();
+  $('note').textContent='Could not reach server, using fallback link.';
+  return fb;
  }
- return true;
 }
 $('copy').onclick=async()=>{
- if(!ready())return;
- const url=link();
+ const url=await getShareUrl();
+ if(!url)return;
  try{
   await navigator.clipboard.writeText(url);
-  if(url.length<=MAX_LINK_BYTES)$('note').textContent='Link copied! Uploaded photos are included in the link.';
+  if(url.includes('?id='))$('note').textContent='Short link copied!';
  }catch{prompt('Copy your link',url)}
 };
-$('wa').onclick=()=>{
- if(!ready())return;
- open('https://wa.me/?text='+encodeURIComponent('A Christmas card for you: '+link()),'_blank');
+$('wa').onclick=async()=>{
+ const url=await getShareUrl();
+ if(!url)return;
+ open('https://wa.me/?text='+encodeURIComponent('A Christmas card for you: '+url),'_blank');
 };
-$('share').onclick=()=>{
- if(!ready())return;
- const url=link();
+$('share').onclick=async()=>{
+ const url=await getShareUrl();
+ if(!url)return;
  navigator.share?navigator.share({title:'A Christmas card for you',url}).catch(()=>{}):$('copy').click();
 };
 /* snow, fireworks, lettering */
@@ -451,9 +486,9 @@ $('envelope').onclick=()=>{
 $('see').onclick=()=>{update();intro()};
 $('replay').onclick=intro;
 $('own').onclick=()=>{
- d.pos=[];d.pics=[];d.photo='';pics=[];rawFiles=[];
+ d.pos=[];d.pics=[];d.photo='';d.photoUrls=[];pics=[];rawFiles=[];invalidateShare();
  run++;timers.forEach(clearTimeout);banner=0;
- history.replaceState(null,'',location.href.split('#')[0]);
+ history.replaceState(null,'',baseUrl());
  $('stage').hidden=true;$('home').hidden=false;
  $('to').value=$('from').value=$('photo').value='';$('files').value='';
  update();keep();scrollTo(0,0);
@@ -461,21 +496,22 @@ $('own').onclick=()=>{
 $('files').onchange=async e=>{
  rawFiles=[...e.target.files].slice(0,MAX_PICS);
  if(!rawFiles.length)return;
- $('note').textContent='Preparing your photo(s) so they show inside the shared link...';
- const compressed=await encodeUploads(rawFiles);
+ invalidateShare();
+ $('note').textContent='Preparing your photo(s)...';
+ const compressed=await encodeUploads(rawFiles,true);
  if(!compressed.length){
   $('note').textContent='Could not read those photo(s). Please try JPG, PNG, or WebP.';
   return;
  }
  d.pics=compressed;
+ d.photoUrls=[];
  d.pos=[];sel=0;
  pics=(await Promise.all(compressed.map(u=>load1(u)))).filter(Boolean);
  update();keep();
- const kb=Math.round(link().length/1024);
- $('note').textContent=compressed.length+' photo(s) added and saved inside your link ('+kb+' KB).'+(link().length>MAX_LINK_BYTES?' For WhatsApp, fewer photos work best.':'');
+ $('note').textContent=compressed.length+' photo(s) added. Tap Copy link or Send on WhatsApp to create a short link.';
 };
 $('clearPics').onclick=()=>{
- d.pics=[];pics=[];rawFiles=[];d.pos=[];sel=0;$('files').value='';
+ d.pics=[];d.photoUrls=[];pics=[];rawFiles=[];d.pos=[];sel=0;$('files').value='';invalidateShare();
  update();keep();
  $('note').textContent='Uploaded photos removed.';
 };
@@ -515,7 +551,7 @@ $('preview').onpointerdown=e=>{
  const im=e.target.closest('img');if(!im)return;e.preventDefault();sel=+im.dataset.k;mark();
  const box=im.parentElement.getBoundingClientRect(),[x,y,w]=place(d,sel),sx=e.clientX,sy=e.clientY;im.setPointerCapture(e.pointerId);
  im.onpointermove=ev=>{move(sel,x+(ev.clientX-sx)/box.width*100,y+(ev.clientY-sy)/box.height*100,w);im.style.left=d.pos[sel][0]+'%';im.style.top=d.pos[sel][1]+'%'};
- im.onpointerup=im.onpointercancel=()=>{im.onpointermove=null;update();keep()};
+ im.onpointerup=im.onpointercancel=()=>{im.onpointermove=null;invalidateShare();update();keep()};
 };
 $('tools').onclick=e=>{
  const a=e.target.dataset.a;if(!a)return;const [x,y,w]=place(d,sel);
@@ -525,7 +561,7 @@ $('tools').onclick=e=>{
  if(a==='small')move(sel,x,y,w-6);
  if(a==='big')move(sel,x,y,w+6);
  if(a==='hide'){move(sel,x,y,0);const next=allSources(d).findIndex((_,k)=>place(d,k)[2]);sel=Math.max(0,next)}
- update();keep();
+ invalidateShare();update();keep();
 };
 /* draw the finished card into a PNG */
 $('picture').onclick=async()=>{
@@ -558,13 +594,47 @@ $('picture').onclick=async()=>{
  }catch{$('note').textContent='Could not export picture because an external photo blocked sharing. Upload it from your phone instead.'}
 };
 $('lights').innerHTML=many(18,i=>`<i style="color:${COL[i%5]};animation-delay:-${i*.23}s"></i>`);
-function load(){
+function applySharedData(o){
+ const str=(v,n)=>String(v??'').slice(0,n);
+ const validPics=Array.isArray(o.pics)?o.pics.filter(isSafeDataImg).slice(0,MAX_PICS):[];
+ const validUrls=Array.isArray(o.photoUrls)?o.photoUrls.filter(u=>typeof u==='string'&&/^https:\/\//i.test(u)).slice(0,MAX_PICS):[];
+ d={
+  c:Number.isInteger(o.c)&&ART[o.c]?o.c:0,
+  to:str(o.to,30),from:str(o.from,30),msg:str(o.msg,160),photo:str(o.photo,3000),
+  photoUrls:validUrls,
+  pics:validPics,
+  ink:/^#[0-9a-f]{6}$/i.test(o.ink)?o.ink:INK[0],
+  snow:['60','140','300'].includes(o.snow)?o.snow:'140',
+  music:!!o.music,
+  deco:['auto','hearts','stars','holly','none'].includes(o.deco)?o.deco:'auto',
+  tune:['jingle','silent','bells'].includes(o.tune)?o.tune:'jingle',
+  pos:(Array.isArray(o.pos)?o.pos.slice(0,MAX_PICS):[]).map((p,k)=>Array.isArray(p)&&p.length===3&&p.every(n=>Number.isFinite(n)&&n>=0&&n<=100)?p:SLOTS[k])
+ };
+ pics=[];
+ for(const k of ['to','from','msg','photo','ink','snow','deco','tune'])$(k).value=d[k];
+ $('music').checked=d.music;
+ update();intro();
+}
+async function load(){
+ const id=new URLSearchParams(location.search).get('id');
+ if(id&&/^[a-z0-9]{6,16}$/i.test(id)){
+  try{
+   const r=await fetch('/api/card?id='+encodeURIComponent(id.toLowerCase()));
+   if(!r.ok)throw new Error('not found');
+   const o=await r.json();
+   return applySharedData(o);
+  }catch{
+   update();
+   $('note').textContent='That card link could not be found, so here is a fresh card.';
+   return;
+  }
+ }
  if(!location.hash.startsWith('#w=')){
   try{
    const o=JSON.parse(localStorage.getItem('xmas'));
    if(o){
     const validPics=Array.isArray(o.pics)?o.pics.filter(isSafeDataImg).slice(0,MAX_PICS):[];
-    d={...d,...o,c:ART[o.c]?o.c:0,pics:validPics};
+    d={...d,...o,c:ART[o.c]?o.c:0,pics:validPics,photoUrls:[]};
     for(const k of KEEP)$(k).value=d[k];
     $('music').checked=d.music;
    }
@@ -573,23 +643,7 @@ function load(){
  }
  try{
   const o=decode(location.hash.slice(3));
-  const str=(v,n)=>String(v??'').slice(0,n);
-  const validPics=Array.isArray(o.pics)?o.pics.filter(isSafeDataImg).slice(0,MAX_PICS):[];
-  d={
-   c:Number.isInteger(o.c)&&ART[o.c]?o.c:0,
-   to:str(o.to,30),from:str(o.from,30),msg:str(o.msg,160),photo:str(o.photo,3000),
-   pics:validPics,
-   ink:/^#[0-9a-f]{6}$/i.test(o.ink)?o.ink:INK[0],
-   snow:['60','140','300'].includes(o.snow)?o.snow:'140',
-   music:!!o.music,
-   deco:['auto','hearts','stars','holly','none'].includes(o.deco)?o.deco:'auto',
-   tune:['jingle','silent','bells'].includes(o.tune)?o.tune:'jingle',
-   pos:(Array.isArray(o.pos)?o.pos.slice(0,MAX_PICS):[]).map((p,k)=>Array.isArray(p)&&p.length===3&&p.every(n=>Number.isFinite(n)&&n>=0&&n<=100)?p:SLOTS[k])
-  };
-  pics=[];
-  for(const k of ['to','from','msg','photo','ink','snow','deco','tune'])$(k).value=d[k];
-  $('music').checked=d.music;
-  update();intro();
+  applySharedData(o);
  }catch{update();$('note').textContent='That link looks incomplete, so here is a fresh card.'}
 }
 addEventListener('pointerdown',e=>{if(!calm&&!$('stage').hidden&&!$('after').hidden&&!e.target.closest('button,a')){wake();burst(e.clientX,e.clientY)}});
