@@ -115,8 +115,9 @@ footer{margin-top:-120px}
 <option value="Wishing you a restful holiday and a wonderful new year ahead.">For a colleague</option></select></label>
 <label>Message<textarea id="msg" rows="4" maxlength="160">May your home be warm and your heart be full. Merry Christmas!</textarea></label>
 <p id="count" style="text-align:right;font-size:15px;opacity:.75;margin:-8px 0 8px"></p>
-<label>Your photos from this phone (up to 6, for the video)<input id="files" type="file" accept="image/*" multiple></label>
-<label>Photo links, one per line (these play in the shared link)<textarea id="photo" rows="3" maxlength="1500" placeholder="https://..."></textarea></label>
+<label>Your photos from this phone (up to 6 — saved right inside the link)<input id="files" type="file" accept="image/*" multiple></label>
+<button type="button" id="clearPics" class="alt" hidden style="font-size:15px;padding:6px 12px;margin:0 0 10px">Remove uploaded photos</button>
+<label>Photo links, one per line (optional, https:// links)<textarea id="photo" rows="3" maxlength="3000" placeholder="https://..."></textarea></label>
 <label>Ink colour<input id="ink" type="color"></label>
 <label>Snow<select id="snow"><option value="60">Light</option><option value="140" selected>Gentle</option><option value="300">Heavy</option></select></label>
 <label>Decorate the card<select id="deco"><option value="auto">Match the card</option><option value="hearts">Fill with hearts</option><option value="stars">Golden stars</option><option value="holly">Holly berries</option><option value="none">Keep it plain</option></select></label>
@@ -196,11 +197,83 @@ function decoSvg(kind){
   if(kind==='stars')return `<path class="pop" style="animation-delay:-${i%7*.25}s" transform="translate(${x} ${y}) scale(${.5+i%3*.18})" d="M0-18L5-5H18L8 3L12 17L0 9L-12 17L-8 3L-18-5H-5Z" fill="#e8b84b"/>`;
   return `<g transform="translate(${x} ${y}) rotate(${i*47})"><ellipse rx="13" ry="6" fill="#24503c"/><circle cx="3" cy="4" r="4.5" fill="#a32e2a"/></g>`;})}</svg>`;
 }
-let d={c:0,to:'',from:'',msg:$('msg').value,photo:'',ink:INK[0],snow:'140',music:true,deco:'auto',tune:'jingle',pos:[]};
+const MAX_PICS=6;
+const MAX_LINK_BYTES=55000;
+const isSafeDataImg=u=>typeof u==='string'&&/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(u);
+const links=v=>String(v||'').split(/\s+/).filter(u=>/^https:\/\//i.test(u)).slice(0,MAX_PICS);
+const allSources=s=>{
+ const uploaded=Array.isArray(s.pics)?s.pics.filter(isSafeDataImg):[];
+ const ext=links(s.photo);
+ return [...uploaded,...ext].slice(0,MAX_PICS);
+};
+let d={c:0,to:'',from:'',msg:$('msg').value,photo:'',pics:[],ink:INK[0],snow:'140',music:true,deco:'auto',tune:'jingle',pos:[]};
 let pics=[];
-const links=v=>String(v).split(/\s+/).filter(u=>/^https:\/\//i.test(u)).slice(0,6);
-const load1=src=>new Promise(r=>{const im=new Image();im.referrerPolicy='no-referrer';im.onload=()=>r(im);im.onerror=()=>r(null);im.src=src});
-const photos=async()=>pics.length?pics:(await Promise.all(links(d.photo).map(load1))).filter(Boolean);
+let rawFiles=[];
+const load1=(src,cors=false)=>new Promise(r=>{
+ const im=new Image();
+ if(/^https:\/\//i.test(src)){
+  im.referrerPolicy='no-referrer';
+  if(cors)im.crossOrigin='anonymous';
+ }
+ im.onload=()=>r(im);
+ im.onerror=()=>r(null);
+ im.src=src;
+});
+const photos=async(cors=false)=>{
+ const srcs=allSources(d);
+ if(!srcs.length)return [];
+ if(pics.length===srcs.length&&pics.every((p,i)=>p&&p.src===srcs[i])&&!cors)return pics;
+ const loaded=(await Promise.all(srcs.map(u=>load1(u,cors&&/^https:\/\//i.test(u))))).filter(Boolean);
+ if(!cors)pics=loaded;
+ return loaded;
+};
+/* Compress uploaded files into compact data URLs so they travel inside the shared link */
+async function readDrawable(file){
+ if(window.createImageBitmap){
+  try{
+   const bmp=await createImageBitmap(file,{imageOrientation:'from-image'});
+   return {src:bmp,w:bmp.width,h:bmp.height,close:()=>bmp.close&&bmp.close()};
+  }catch{}
+ }
+ const url=URL.createObjectURL(file);
+ const im=await load1(url);
+ URL.revokeObjectURL(url);
+ if(!im)return null;
+ return {src:im,w:im.naturalWidth||im.width,h:im.naturalHeight||im.height,close:()=>{}};
+}
+async function compressFile(file,maxSide,quality){
+ const dr=await readDrawable(file);
+ if(!dr)return null;
+ try{
+  const scale=Math.min(1,maxSide/Math.max(dr.w,dr.h));
+  const w=Math.max(1,Math.round(dr.w*scale)),h=Math.max(1,Math.round(dr.h*scale));
+  const c=document.createElement('canvas');c.width=w;c.height=h;
+  const ctx=c.getContext('2d');
+  ctx.fillStyle='#fff';ctx.fillRect(0,0,w,h);
+  ctx.drawImage(dr.src,0,0,w,h);
+  let out=c.toDataURL('image/webp',quality);
+  if(!out.startsWith('data:image/webp'))out=c.toDataURL('image/jpeg',quality);
+  return isSafeDataImg(out)?out:null;
+ }finally{
+  dr.close();
+ }
+}
+async function encodeUploads(files){
+ const n=files.length;
+ const presets=[
+  n<=1?[360,0.62]:n===2?[300,0.58]:n<=4?[240,0.54]:[200,0.5],
+  n<=1?[260,0.5]:n===2?[220,0.46]:n<=4?[180,0.42]:[150,0.4],
+  n<=1?[200,0.42]:n===2?[170,0.38]:n<=4?[140,0.35]:[120,0.32]
+ ];
+ let best=[];
+ for(const [maxSide,quality] of presets){
+  const list=(await Promise.all(files.map(f=>compressFile(f,maxSide,quality)))).filter(Boolean);
+  best=list;
+  const testLink=encode({...d,pics:list}).length;
+  if(testLink<=MAX_LINK_BYTES)break;
+ }
+ return best;
+}
 /* camera flies into each photo and finds the next one inside it */
 const SHOT=3,film=$('film'),fg=film.getContext('2d');let run=0;
 function framed(im,scale,alpha,tilt){
@@ -227,7 +300,6 @@ function playFilm(list,done){
  (function step(now){if(id!==run)return;const t=Math.max(0,(now-start)/1000);filmFrame(list,Math.min(t,total(list)-.01));if(t<total(list))requestAnimationFrame(step);else done&&done()})(start);
 }
 const SLOTS=[[24,13,28],[76,86,28],[76,13,28],[50,86,28],[18,68,22],[82,68,22]];
-const sources=s=>pics.length&&s===d?pics.map(p=>p.src):links(s.photo);
 const place=(s,k)=>(s.pos&&s.pos[k])||SLOTS[k]||SLOTS[0];
 function card(s,i,animate){
  const el=document.createElement('div');el.className='card d'+(i+1);
@@ -235,15 +307,17 @@ function card(s,i,animate){
  const w=el.querySelector('.words');w.style.color=s.ink;
  const lines=[s.to?'Dear '+s.to+',':'Merry Christmas',s.msg,s.from?'Yours, '+s.from:''];
  [...w.children].forEach((n,k)=>{n.textContent=lines[k];if(animate){n.className+=' line';n.style.animationDelay=(.5+k*1.3)+'s'}});
- sources(s).forEach((src,k)=>{
+ allSources(s).forEach((src,k)=>{
   const [x,y,w]=place(s,k);if(!w)return;
-  const im=new Image();im.alt='Photo '+(k+1);im.draggable=false;im.referrerPolicy='no-referrer';im.onerror=()=>im.remove();im.src=src;
+  const im=new Image();im.alt='Photo '+(k+1);im.draggable=false;
+  if(/^https:\/\//i.test(src))im.referrerPolicy='no-referrer';
+  im.onerror=()=>im.remove();im.src=src;
   im.dataset.k=k;if(y<30){const under=Math.min(55,y+w*5/14+2),words=el.querySelector('.words');if(under>(parseFloat(words.style.top)||0)){words.style.top=under+'%';words.style.height='36%'}}
   Object.assign(im.style,{left:x+'%',top:y+'%',width:w+'%'});el.append(im)});
  return el;
 }
 NAMES.forEach((n,i)=>{const b=document.createElement('button');b.className='pick';b.type='button';
- b.append(card({to:'',from:'',msg:'',photo:'',ink:INK[i],deco:'auto'},i),n);
+ b.append(card({to:'',from:'',msg:'',photo:'',pics:[],ink:INK[i],deco:'auto'},i),n);
  b.onclick=()=>{d.c=i;d.ink=$('ink').value=INK[i];update();$('write').scrollIntoView()};$('gallery').append(b)});
 $('hero').innerHTML=`<svg viewBox="0 0 600 300" preserveAspectRatio="xMidYMax slice" aria-hidden="true"><rect width="600" height="300" fill="#1c3357"/>${many(60,i=>`<circle class="twinkle" style="animation-delay:-${i%9*.3}s" cx="${(i*97)%600}" cy="${(i*43)%170}" r="${1+i%3*.5}" fill="#f4ead2"/>`)}<circle cx="480" cy="55" r="28" fill="#f4ead2"/><path d="M0 230Q150 160 320 225T600 200V300H0Z" fill="#b9cbd6"/>${tree(70,230,.9)}${tree(135,240,.6)}${house(190,185,'#a32e2a')}${house(285,200,'#d9a441')}${house(375,182,'#24503c')}${tree(510,225,1.1)}<path d="M0 270Q200 235 600 275V300H0Z" fill="#f2f4f0"/></svg>`;
 $('start').onclick=()=>$('gallery').scrollIntoView();
@@ -252,21 +326,64 @@ function update(){
  for(const k of ['to','from','msg','photo','ink','snow','deco','tune'])d[k]=$(k).value;
  d.music=$('music').checked;
  $('preview').replaceChildren(card(d,d.c));
- $('tools').hidden=!sources(d).length;mark();
+ $('tools').hidden=!allSources(d).length;
+ $('clearPics').hidden=!d.pics.length;
+ mark();
  [...$('gallery').children].forEach((b,i)=>b.setAttribute('aria-pressed',i===d.c));
  flakes(+d.snow);
 }
 $('ink').value=d.ink;
 const KEEP=['to','from','msg','photo','ink','snow','deco','tune'];
-function keep(){try{localStorage.setItem('xmas',JSON.stringify({...d}))}catch{}}
+function keep(){
+ try{localStorage.setItem('xmas',JSON.stringify(d))}
+ catch{
+  try{localStorage.setItem('xmas',JSON.stringify({...d,pics:[]}))}catch{}
+ }
+}
 $('form').oninput=e=>{if(e.target.id==='ready'&&e.target.value)$('msg').value=e.target.value;update();keep()};
-const encode=o=>btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(o)))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
-const decode=s=>JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0))));
+/* Chunked base64url encoder/decoder — safe for large payloads with embedded photos */
+const encode=o=>{
+ const bytes=new TextEncoder().encode(JSON.stringify(o));
+ let bin='';
+ for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode(...bytes.subarray(i,i+8192));
+ return btoa(bin).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+};
+const decode=s=>{
+ const pad=s.length%4?'='.repeat(4-s.length%4):'';
+ const bin=atob((s+pad).replace(/-/g,'+').replace(/_/g,'/'));
+ const bytes=new Uint8Array(bin.length);
+ for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
+ return JSON.parse(new TextDecoder().decode(bytes));
+};
 const link=()=>location.href.split('#')[0]+'#w='+encode(d);
-function ready(){if(location.protocol.startsWith('http'))return true;$('note').textContent='Put this page online first, then the link will work for others.';return false}
-$('copy').onclick=async()=>{if(!ready())return;try{await navigator.clipboard.writeText(link());$('note').textContent='Link copied.'}catch{prompt('Copy your link',link())}};
-$('wa').onclick=()=>{if(ready())open('https://wa.me/?text='+encodeURIComponent('A Christmas card for you: '+link()),'_blank')};
-$('share').onclick=()=>{if(!ready())return;navigator.share?navigator.share({title:'A Christmas card for you',url:link()}).catch(()=>{}):$('copy').click()};
+function ready(){
+ if(!location.protocol.startsWith('http')){
+  $('note').textContent='Put this page online first, then the link will work for others.';
+  return false;
+ }
+ const url=link();
+ if(url.length>MAX_LINK_BYTES){
+  $('note').textContent='Heads up: this link is very long ('+Math.round(url.length/1024)+' KB). Some chat apps may trim it. Try fewer photos or use https:// links.';
+ }
+ return true;
+}
+$('copy').onclick=async()=>{
+ if(!ready())return;
+ const url=link();
+ try{
+  await navigator.clipboard.writeText(url);
+  if(url.length<=MAX_LINK_BYTES)$('note').textContent='Link copied! Uploaded photos are included in the link.';
+ }catch{prompt('Copy your link',url)}
+};
+$('wa').onclick=()=>{
+ if(!ready())return;
+ open('https://wa.me/?text='+encodeURIComponent('A Christmas card for you: '+link()),'_blank');
+};
+$('share').onclick=()=>{
+ if(!ready())return;
+ const url=link();
+ navigator.share?navigator.share({title:'A Christmas card for you',url}).catch(()=>{}):$('copy').click();
+};
 /* snow, fireworks, lettering */
 const cv=$('fx'),g=cv.getContext('2d');let W,H,snow=[],sparks=[],rockets=[],banner=0;
 function size(){W=innerWidth;H=innerHeight;const r=Math.min(devicePixelRatio,2);cv.width=W*r;cv.height=H*r;g.setTransform(r,0,0,r,0,0)}
@@ -333,11 +450,34 @@ $('envelope').onclick=()=>{
 };
 $('see').onclick=()=>{update();intro()};
 $('replay').onclick=intro;
-$('own').onclick=()=>{d.pos=[];run++;timers.forEach(clearTimeout);banner=0;history.replaceState(null,'',location.href.split('#')[0]);$('stage').hidden=true;$('home').hidden=false;$('to').value=$('from').value='';update();scrollTo(0,0)};
+$('own').onclick=()=>{
+ d.pos=[];d.pics=[];d.photo='';pics=[];rawFiles=[];
+ run++;timers.forEach(clearTimeout);banner=0;
+ history.replaceState(null,'',location.href.split('#')[0]);
+ $('stage').hidden=true;$('home').hidden=false;
+ $('to').value=$('from').value=$('photo').value='';$('files').value='';
+ update();keep();scrollTo(0,0);
+};
 $('files').onchange=async e=>{
- const list=await Promise.all([...e.target.files].slice(0,6).map(f=>load1(URL.createObjectURL(f))));
- pics=list.filter(Boolean);d.pos=[];sel=0;update();
- $('note').textContent=pics.length+' photo(s) added. They stay on this phone, so use "Save as video" to send them.';
+ rawFiles=[...e.target.files].slice(0,MAX_PICS);
+ if(!rawFiles.length)return;
+ $('note').textContent='Preparing your photo(s) so they show inside the shared link...';
+ const compressed=await encodeUploads(rawFiles);
+ if(!compressed.length){
+  $('note').textContent='Could not read those photo(s). Please try JPG, PNG, or WebP.';
+  return;
+ }
+ d.pics=compressed;
+ d.pos=[];sel=0;
+ pics=(await Promise.all(compressed.map(u=>load1(u)))).filter(Boolean);
+ update();keep();
+ const kb=Math.round(link().length/1024);
+ $('note').textContent=compressed.length+' photo(s) added and saved inside your link ('+kb+' KB).'+(link().length>MAX_LINK_BYTES?' For WhatsApp, fewer photos work best.':'');
+};
+$('clearPics').onclick=()=>{
+ d.pics=[];pics=[];rawFiles=[];d.pos=[];sel=0;$('files').value='';
+ update();keep();
+ $('note').textContent='Uploaded photos removed.';
 };
 $('movie').onclick=async()=>{
  update();const list=await photos();if(!list.length){$('note').textContent='Add a photo first.';return}
@@ -347,11 +487,12 @@ $('movie').onclick=async()=>{
 let rec=null;
 $('save').onclick=async()=>{
  update();
- if(!pics.length){$('note').textContent='Choose photos from your phone first.';return}
+ const list=await photos(true);
+ if(!list.length){$('note').textContent='Choose photos from your phone first (or use CORS-enabled https:// links).';return}
  if(!window.MediaRecorder||!film.captureStream){$('note').textContent='This browser cannot make videos. Try Chrome.';return}
  $('save').disabled=true;$('note').textContent='Making your video. Keep this screen open.';
  wake();stop();rec=ac.createMediaStreamDestination();
- filmFrame(pics,0);
+ filmFrame(list,0);
  const stream=new MediaStream([...film.captureStream(30).getTracks(),...rec.stream.getTracks()]);
  const type=['video/mp4','video/webm'].find(t=>MediaRecorder.isTypeSupported(t))||'';
  const mr=new MediaRecorder(stream,type?{mimeType:type}:{}),parts=[];
@@ -365,7 +506,7 @@ $('save').onclick=async()=>{
   $('note').textContent='Your video is ready.';
  };
  mr.start();if(d.music)play();
- playFilm(pics,()=>mr.stop());
+ playFilm(list,()=>mr.stop());
 };
 let sel=0;
 function mark(){$('preview').querySelectorAll('img').forEach(im=>im.classList.toggle('sel',+im.dataset.k===sel))}
@@ -374,7 +515,7 @@ $('preview').onpointerdown=e=>{
  const im=e.target.closest('img');if(!im)return;e.preventDefault();sel=+im.dataset.k;mark();
  const box=im.parentElement.getBoundingClientRect(),[x,y,w]=place(d,sel),sx=e.clientX,sy=e.clientY;im.setPointerCapture(e.pointerId);
  im.onpointermove=ev=>{move(sel,x+(ev.clientX-sx)/box.width*100,y+(ev.clientY-sy)/box.height*100,w);im.style.left=d.pos[sel][0]+'%';im.style.top=d.pos[sel][1]+'%'};
- im.onpointerup=im.onpointercancel=()=>{im.onpointermove=null;update()};
+ im.onpointerup=im.onpointercancel=()=>{im.onpointermove=null;update();keep()};
 };
 $('tools').onclick=e=>{
  const a=e.target.dataset.a;if(!a)return;const [x,y,w]=place(d,sel);
@@ -383,42 +524,71 @@ $('tools').onclick=e=>{
  if(a==='bottom')move(sel,x,86,w||28);
  if(a==='small')move(sel,x,y,w-6);
  if(a==='big')move(sel,x,y,w+6);
- if(a==='hide'){move(sel,x,y,0);const next=sources(d).findIndex((_,k)=>place(d,k)[2]);sel=Math.max(0,next)}
- update();
+ if(a==='hide'){move(sel,x,y,0);const next=allSources(d).findIndex((_,k)=>place(d,k)[2]);sel=Math.max(0,next)}
+ update();keep();
 };
 /* draw the finished card into a PNG */
 $('picture').onclick=async()=>{
- update();if(!pics.length&&links(d.photo).length){$('note').textContent='To save a picture, choose photos from your phone instead of links.';return}
+ update();
+ const drawPics=await photos(true);
+ if(!drawPics.length&&links(d.photo).length){$('note').textContent='To save a picture, upload photos from your phone instead of external links.';return}
  const c=document.createElement('canvas');c.width=1000;c.height=1400;const x=c.getContext('2d');
  const svg=sv=>load1('data:image/svg+xml;charset=utf-8,'+encodeURIComponent(sv.replace('<svg ','<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1400" ')));
  const el=$('preview').firstChild;
  for(const node of el.querySelectorAll('svg')){const im=await svg(node.outerHTML.replace(/ class="[^"]*"/g,''));if(im)x.drawImage(im,0,0)}
  await document.fonts.ready;
- const left=el.getBoundingClientRect(),words=el.querySelector('.words'),k=1000/el.clientWidth;
+ const words=el.querySelector('.words'),k=1000/el.clientWidth;
  x.fillStyle=d.ink;const bx=words.offsetLeft*k,bw=words.offsetWidth*k,center=getComputedStyle(words).textAlign!=='left';x.textAlign=center?'center':'left';x.textBaseline='top';
  const rows=[];for(const n of words.children){if(!n.textContent)continue;const cs=getComputedStyle(n),size=parseFloat(cs.fontSize)*k;x.font=`${cs.fontStyle} ${cs.fontWeight} ${size}px ${cs.fontFamily}`;
   for(const part of n.textContent.split('\n')){let line='';for(const w of part.split(' ')){if(line&&x.measureText(line+' '+w).width>bw){rows.push([line,x.font,size]);line=w}else line=line?line+' '+w:w}rows.push([line,x.font,size])}}
  let y=words.offsetTop*k+Math.max(0,(words.offsetHeight*k-rows.reduce((t,r)=>t+r[2]*1.2,0))/2);
  for(const [line,font,size] of rows){x.font=font;x.fillText(line,center?bx+bw/2:bx,y,bw);y+=size*1.2}
- pics.forEach((im,i)=>{const [px,py,w]=place(d,i);if(!w)return;const side=w*10,crop=Math.min(im.width,im.height);
+ drawPics.forEach((im,i)=>{const [px,py,w]=place(d,i);if(!w)return;const side=w*10,crop=Math.min(im.width,im.height);
   x.save();x.translate(px*10,py*14);x.rotate((i%2?4:-4)*Math.PI/180);x.shadowColor='#0007';x.shadowBlur=20;x.fillStyle='#fff';x.fillRect(-side/2,-side/2,side,side);x.shadowBlur=0;
   x.drawImage(im,(im.width-crop)/2,(im.height-crop)/2,crop,crop,-side/2+10,-side/2+10,side-20,side-20);x.restore()});
  x.fillStyle='#a32e2a';x.beginPath();x.arc(130,1290,80,0,7);x.fill();x.fillStyle='#f4ead2';x.textAlign='center';x.textBaseline='middle';x.font='700 40px Caveat,cursive';x.fillText('with',130,1270);x.fillText('love',130,1310);
- c.toBlob(blob=>{const file=new File([blob],'christmas-card.png',{type:'image/png'}),a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=file.name;a.textContent='Download your card';a.style.color='#f6dc9a';
-  $('videobox').replaceChildren(a);
-  if(navigator.canShare&&navigator.canShare({files:[file]})){const b=document.createElement('button');b.type='button';b.textContent='Share the picture';b.onclick=()=>navigator.share({files:[file]}).catch(()=>{});$('videobox').append(b)}
-  $('note').textContent='Your card picture is ready.'});
+ try{
+  c.toBlob(blob=>{
+   if(!blob){$('note').textContent='Could not create picture.';return}
+   const file=new File([blob],'christmas-card.png',{type:'image/png'}),a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=file.name;a.textContent='Download your card';a.style.color='#f6dc9a';
+   $('videobox').replaceChildren(a);
+   if(navigator.canShare&&navigator.canShare({files:[file]})){const b=document.createElement('button');b.type='button';b.textContent='Share the picture';b.onclick=()=>navigator.share({files:[file]}).catch(()=>{});$('videobox').append(b)}
+   $('note').textContent='Your card picture is ready.';
+  });
+ }catch{$('note').textContent='Could not export picture because an external photo blocked sharing. Upload it from your phone instead.'}
 };
 $('lights').innerHTML=many(18,i=>`<i style="color:${COL[i%5]};animation-delay:-${i*.23}s"></i>`);
 function load(){
  if(!location.hash.startsWith('#w=')){
-  try{const o=JSON.parse(localStorage.getItem('xmas'));if(o){d={...d,...o,c:ART[o.c]?o.c:0};for(const k of KEEP)$(k).value=d[k];$('music').checked=d.music}}catch{}
-  return update()}
- try{const o=decode(location.hash.slice(3));
+  try{
+   const o=JSON.parse(localStorage.getItem('xmas'));
+   if(o){
+    const validPics=Array.isArray(o.pics)?o.pics.filter(isSafeDataImg).slice(0,MAX_PICS):[];
+    d={...d,...o,c:ART[o.c]?o.c:0,pics:validPics};
+    for(const k of KEEP)$(k).value=d[k];
+    $('music').checked=d.music;
+   }
+  }catch{}
+  return update();
+ }
+ try{
+  const o=decode(location.hash.slice(3));
   const str=(v,n)=>String(v??'').slice(0,n);
-  d={c:Number.isInteger(o.c)&&ART[o.c]?o.c:0,to:str(o.to,30),from:str(o.from,30),msg:str(o.msg,160),photo:str(o.photo,1500),ink:/^#[0-9a-f]{6}$/i.test(o.ink)?o.ink:INK[0],snow:['60','140','300'].includes(o.snow)?o.snow:'140',music:!!o.music,deco:['auto','hearts','stars','holly','none'].includes(o.deco)?o.deco:'auto',tune:['jingle','silent','bells'].includes(o.tune)?o.tune:'jingle',
-   pos:(Array.isArray(o.pos)?o.pos.slice(0,6):[]).map((p,k)=>Array.isArray(p)&&p.length===3&&p.every(n=>Number.isFinite(n)&&n>=0&&n<=100)?p:SLOTS[k])};
-  for(const k of ['to','from','msg','photo','ink','snow','deco','tune'])$(k).value=d[k];$('music').checked=d.music;
+  const validPics=Array.isArray(o.pics)?o.pics.filter(isSafeDataImg).slice(0,MAX_PICS):[];
+  d={
+   c:Number.isInteger(o.c)&&ART[o.c]?o.c:0,
+   to:str(o.to,30),from:str(o.from,30),msg:str(o.msg,160),photo:str(o.photo,3000),
+   pics:validPics,
+   ink:/^#[0-9a-f]{6}$/i.test(o.ink)?o.ink:INK[0],
+   snow:['60','140','300'].includes(o.snow)?o.snow:'140',
+   music:!!o.music,
+   deco:['auto','hearts','stars','holly','none'].includes(o.deco)?o.deco:'auto',
+   tune:['jingle','silent','bells'].includes(o.tune)?o.tune:'jingle',
+   pos:(Array.isArray(o.pos)?o.pos.slice(0,MAX_PICS):[]).map((p,k)=>Array.isArray(p)&&p.length===3&&p.every(n=>Number.isFinite(n)&&n>=0&&n<=100)?p:SLOTS[k])
+  };
+  pics=[];
+  for(const k of ['to','from','msg','photo','ink','snow','deco','tune'])$(k).value=d[k];
+  $('music').checked=d.music;
   update();intro();
  }catch{update();$('note').textContent='That link looks incomplete, so here is a fresh card.'}
 }
